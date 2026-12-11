@@ -213,6 +213,7 @@ class Autoscaler:
         self.conc = max(MIN_CONC, cfg.check_concurrency)
         self.per_unit = max(1, cfg.sample_per_24 * max(1, len(cfg.scan_ports)))
         self._ceiling_warned = False
+        self._ram_warned = False
 
     async def _apply(self, conc):
         self.conc = conc
@@ -271,6 +272,18 @@ class Autoscaler:
                          old, new, workers, cpu_ratio * 100, ram_ratio * 100,
                          " [ram-bound]" if ram_ratio > self.ram_target - BAND
                          and cpu_ratio < self.cpu_target - BAND else "")
+            elif cpu_ratio < self.cpu_target - BAND \
+                    and ram_ratio >= self.ram_target - BAND:
+                # the small-instance case: memory is the binder, not cpu
+                if not self._ram_warned:
+                    self._ram_warned = True
+                    log.info(
+                        "autoscale: holding concurrency=%d — ram %.0f%% of the "
+                        "%.0f%% target is the limit here, not cpu (%.0f%% of "
+                        "%.0f%%); raise RAM_TARGET or the container's memory "
+                        "limit to go further", self.conc, ram_ratio * 100,
+                        self.ram_target * 100, cpu_ratio * 100,
+                        self.cpu_target * 100)
             elif new == self.ceiling and cpu_ratio < self.cpu_target - BAND \
                     and not self._ceiling_warned:
                 # the one limit waiting cannot fix: say it once, loudly
