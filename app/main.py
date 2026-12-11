@@ -8,7 +8,7 @@ import time
 import aiohttp
 from aiohttp import web
 
-from app.autoscaler import Autoscaler
+from app import autoscaler
 from app.config import Config
 from app.ranges import CloudRangePool, ResidentialPool
 from app.scanners import ScannerGroup
@@ -49,22 +49,39 @@ def _watch(task):
     return task
 
 
+def _resolve_tuning(cfg):
+    """Decide the tuning mode: (autoscale_enabled, cloud_workers, res_workers).
+
+    Usage-target mode needs readable container limits; without them the
+    autoscaler can't hold a percentage, so fall back to the manual knobs
+    instead of running on the built-in autoscaler defaults. In autoscale
+    mode cfg.check_concurrency is set to the ramp-up starting point.
+    """
+    if not cfg.usage_target:
+        return False, cfg.cloud_scanners, cfg.residential_scanners
+    if autoscaler.available_cores() <= 0 or \
+            autoscaler.memory_limit_bytes() <= 0:
+        log.warning("USAGE_TARGET=%d%% set but this container's CPU/RAM "
+                    "limits are unreadable — falling back to the manual knobs "
+                    "(CLOUD_SCANNERS=%d RESIDENTIAL_SCANNERS=%d "
+                    "CHECK_CONCURRENCY=%d)", cfg.usage_target,
+                    cfg.cloud_scanners, cfg.residential_scanners,
+                    cfg.check_concurrency)
+        return False, cfg.cloud_scanners, cfg.residential_scanners
+    cfg.check_concurrency = cfg.AUTO_INITIAL_CONCURRENCY
+    log.info("usage-target mode: USAGE_TARGET=%d%% RAM_TARGET=%d%% — "
+             "auto-tuning concurrency (CLOUD_SCANNERS / RESIDENTIAL_SCANNERS "
+             "/ CHECK_CONCURRENCY are ignored)", cfg.usage_target,
+             cfg.ram_target)
+    return True, cfg.AUTO_WORKERS_PER_GROUP, cfg.AUTO_WORKERS_PER_GROUP
+
+
 async def amain():
     global _selftest_ok
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = Config()
-    if cfg.usage_target:
-        # percentage-driven mode: worker counts are fixed and generous, the
-        # autoscaler owns concurrency (manual counts are ignored on purpose)
-        cfg.check_concurrency = cfg.AUTO_INITIAL_CONCURRENCY
-        cloud_workers = res_workers = cfg.AUTO_WORKERS_PER_GROUP
-        log.info("usage-target mode: USAGE_TARGET=%d%% RAM_TARGET=%d%% — "
-                 "auto-tuning concurrency (CLOUD_SCANNERS / "
-                 "RESIDENTIAL_SCANNERS / CHECK_CONCURRENCY are ignored)",
-                 cfg.usage_target, cfg.ram_target)
-    else:
-        cloud_workers, res_workers = cfg.cloud_scanners, cfg.residential_scanners
+    autoscale, cloud_workers, res_workers = _resolve_tuning(cfg)
     os.makedirs(cfg.data_dir, exist_ok=True)
     store = Store(os.path.join(cfg.data_dir, "catches.jsonl"))
     if store.items:
@@ -135,9 +152,9 @@ async def amain():
                          res_workers),
         ]
         bot.groups = groups
-        if cfg.usage_target:
+        if autoscale:
             tasks.append(_watch(asyncio.create_task(
-                Autoscaler(cfg, groups, stats).run(stop))))
+                autoscaler.Autoscaler(cfg, groups, stats).run(stop))))
         for g in groups:
             tasks.append(_watch(asyncio.create_task(g.run(session, stop))))
 

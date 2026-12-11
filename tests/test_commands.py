@@ -272,6 +272,36 @@ async def run():
               f"cores={autoscaler.available_cores()} "
               f"mem={autoscaler.memory_limit_bytes()} "
               f"rss={autoscaler.rss_bytes()}")
+
+        # 12. usage-target fallback: unreadable limits -> manual knobs win
+        from app.main import _resolve_tuning
+        real_cores = autoscaler.available_cores
+        os.environ["USAGE_TARGET"] = "90"
+        os.environ["CLOUD_SCANNERS"] = "7"
+        os.environ["RESIDENTIAL_SCANNERS"] = "5"
+        os.environ["CHECK_CONCURRENCY"] = "33"
+        try:
+            cfg_auto = Config()
+            auto_on, cw, rw = _resolve_tuning(cfg_auto)
+            check("autotune_on_with_metrics",
+                  auto_on and cw == Config.AUTO_WORKERS_PER_GROUP
+                  and rw == Config.AUTO_WORKERS_PER_GROUP
+                  and cfg_auto.check_concurrency == Config.AUTO_INITIAL_CONCURRENCY,
+                  f"on={auto_on} workers={cw}/{rw} "
+                  f"conc={cfg_auto.check_concurrency}")
+            autoscaler.available_cores = lambda: 0
+            cfg_fb = Config()
+            auto_off, cw2, rw2 = _resolve_tuning(cfg_fb)
+            check("autotune_fallback_to_manual",
+                  (not auto_off) and cw2 == 7 and rw2 == 5
+                  and cfg_fb.check_concurrency == 33,
+                  f"on={auto_off} workers={cw2}/{rw2} "
+                  f"conc={cfg_fb.check_concurrency}")
+        finally:
+            autoscaler.available_cores = real_cores
+            for var in ("USAGE_TARGET", "CLOUD_SCANNERS",
+                        "RESIDENTIAL_SCANNERS", "CHECK_CONCURRENCY"):
+                os.environ.pop(var, None)
     finally:
         await session.close()
         await cleanup()
