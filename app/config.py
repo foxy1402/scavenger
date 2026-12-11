@@ -38,6 +38,11 @@ class Config:
     DEFAULT_PROVIDERS = ("aws,azure,gcp,oci,hetzner,cloudflare,digitalocean,"
                          "alibaba,tencent,vultr,linode,fastly,ovh,scaleway,"
                          "upcloud,ionos,yandex,ibm,contabo,leaseweb")
+    # usage-target mode: the autoscaler starts here and ramps to the target.
+    # Each worker keeps ~40 checks in flight, so 48 workers per group can
+    # saturate the autoscaler's upper concurrency bound.
+    AUTO_INITIAL_CONCURRENCY = 40
+    AUTO_WORKERS_PER_GROUP = 48
 
     def __init__(self):
         self.port = _int("PORT", 8080)
@@ -69,6 +74,22 @@ class Config:
                           (os.environ.get("PROVIDERS", "") or self.DEFAULT_PROVIDERS).split(",")
                           if p.strip()]
         self.selftest = _bool("SELFTEST", False)
+        # usage-target mode: hold ~USAGE_TARGET% of the container's CPU quota
+        # (and RAM_TARGET% of its memory limit) by auto-adjusting concurrency,
+        # instead of hand-tuning scanner counts per instance
+        raw_usage = _int("USAGE_TARGET", 0)
+        self.usage_target = min(100, max(10, raw_usage)) if raw_usage else 0
+        ram = _int("RAM_TARGET", 0) or (self.usage_target - 10
+                                       if self.usage_target else 0)
+        if ram > 88:
+            log.warning("RAM_TARGET=%d capped at 88 — an OOM kill is SIGKILL "
+                        "and skips the shutdown Telegram backup", ram)
+            ram = 88
+        self.ram_target = max(40, ram) if self.usage_target else 0
+        # LLM catches: only gateways whose reply reacts to the probe count
+        self.llm_require_echo = _bool("LLM_REQUIRE_ECHO", True)
+        # egress country lookup for proxy catches (keyless HTTPS services)
+        self.geo_lookup = _bool("GEO_LOOKUP", True)
 
     @staticmethod
     def _ports(raw):

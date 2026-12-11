@@ -27,9 +27,10 @@ PLAIN_SOCKS5_PORT = 11094
 PLAIN_HTTP_PROXY_PORT = 11093
 
 _MODELS = {"data": [{"id": "mock-llm-1"}]}
+# must echo the probe message: the ghost filter rejects canned-greeting replies
 _CHAT = {"id": "cmpl-mock",
          "choices": [{"message": {"role": "assistant",
-                                  "content": "Hello! I am the mock model."}}]}
+                                  "content": "probe-ok — mock model replying."}}]}
 
 
 def _reply():

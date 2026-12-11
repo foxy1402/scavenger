@@ -23,10 +23,21 @@ class ScannerGroup:
         self.bot = bot
         self.stats = stats
         self.workers = workers
-        self.sem = asyncio.Semaphore(cfg.check_concurrency)
+        self.concurrency = max(1, cfg.check_concurrency)
+        self.sem = asyncio.Semaphore(self.concurrency)
         self.units_done = 0
         self.checks_done = 0
         self.catches = 0
+
+    def set_concurrency(self, n):
+        """Resize the probe semaphore at runtime (autoscaler hook). Tasks
+        already holding the old semaphore release back into it; new
+        acquisitions use the replacement."""
+        n = max(1, int(n))
+        if n == self.concurrency:
+            return
+        self.concurrency = n
+        self.sem = asyncio.Semaphore(n)
 
     async def run(self, session, stop):
         tasks = [asyncio.create_task(self._worker(session, stop),
@@ -76,8 +87,9 @@ class ScannerGroup:
                 log.debug("%s unit %s failed: %s", self.name, cidr24, e)
             self.units_done += 1
             if self.units_done % 100 == 0:
-                log.info("%s: units=%d checks=%d catches=%d",
-                         self.name, self.units_done, self.checks_done, self.catches)
+                log.info("%s: units=%d checks=%d catches=%d conc=%d",
+                         self.name, self.units_done, self.checks_done,
+                         self.catches, self.concurrency)
 
     async def _scan_unit(self, session, provider, cidr24):
         net = ipaddress.ip_network(cidr24)

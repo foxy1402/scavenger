@@ -1,12 +1,20 @@
 import asyncio
 import ipaddress
 import json
+import logging
+import re
 import ssl
 
 import aiohttp
 
+log = logging.getLogger("scavenger.probes")
+
 EGRESS_HOST = "api.ipify.org"
 EGRESS_PORT = 443  # every proxy catch must be able to carry HTTPS
+
+# the LLM probe message; a gateway worth catching reacts to it (see
+# _echoes_probe) instead of answering a canned greeting
+PROBE_MESSAGE = "reply probe-ok"
 
 
 async def _tcp_connect(ip, port, timeout):
@@ -95,6 +103,32 @@ def _is_ip(value):
     return True
 
 
+def _echoes_probe(text):
+    """True when a reply actually reacts to PROBE_MESSAGE rather than being a
+    canned greeting: compare with case, punctuation and spacing normalized so
+    'Probe-OK.', 'probe_ok' and 'probe ok' all count."""
+    return "probeok" in re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+async def _lookup_country(session, ip):
+    """Country code of an egress IP; best-effort, "" when unknown.
+    Two keyless HTTPS services, first valid 2-letter answer wins."""
+    for url, key in (("https://ipwho.is/" + ip, "country_code"),
+                     ("https://api.country.is/" + ip, "country")):
+        try:
+            async with session.get(
+                    url, timeout=aiohttp.ClientTimeout(total=6)) as r:
+                if r.status != 200:
+                    continue
+                data = json.loads(await r.content.read(8192))
+                code = str((data or {}).get(key) or "").strip().upper()
+                if len(code) == 2 and code.isalpha():
+                    return code
+        except Exception:
+            continue
+    return ""
+
+
 async def probe_socks5(session, ip, port, cfg):
     """Anonymous SOCKS5: no-auth greeting, then CONNECT to the egress host over
     a real TLS handshake — the catch must actually be able to carry HTTPS."""
@@ -148,7 +182,13 @@ async def probe_socks5(session, ip, port, cfg):
             pass
     if not _is_ip(egress):
         return None
-    return {"egress": egress}
+    res = {"egress": egress}
+    if cfg.geo_lookup:
+        # out-of-band lookup from the scanner itself, not through the proxy
+        country = await _lookup_country(session, egress)
+        if country:
+            res["country"] = country
+    return res
 
 
 async def probe_http(session, ip, port, cfg):
@@ -192,7 +232,13 @@ async def probe_http(session, ip, port, cfg):
             pass
     if not _is_ip(egress):
         return None
-    return {"egress": egress}
+    res = {"egress": egress}
+    if cfg.geo_lookup:
+        # out-of-band lookup from the scanner itself, not through the proxy
+        country = await _lookup_country(session, egress)
+        if country:
+            res["country"] = country
+    return res
 
 
 async def _llm_first_model(session, api, headers, ssl_param, cfg):
@@ -219,7 +265,7 @@ async def _llm_chat(session, api, model, headers, ssl_param, cfg):
     """POST one probe message. Returns (result_dict_or_None, status_code)."""
     payload = {
         "model": model,
-        "messages": [{"role": "user", "content": "reply probe-ok"}],
+        "messages": [{"role": "user", "content": PROBE_MESSAGE}],
         "max_tokens": cfg.llm_max_tokens,
         "stream": False,
     }
@@ -267,6 +313,12 @@ async def _llm_chat(session, api, model, headers, ssl_param, cfg):
         content = ""
     content = content.strip()
     if content:
+        # ghost filter: a reply that ignores the probe and serves a fixed
+        # greeting ("Hello! How can I help you today?") means there is no real
+        # model behind it — weeks of catches showed those are the majority
+        if cfg.llm_require_echo and not _echoes_probe(content):
+            log.debug("ghost gateway reply ignored: %r", content[:80])
+            return None, r.status
         return {"model": model, "reply": content[:200], "status": "ok"}, r.status
     if finish.lower() == "length":
         # no visible answer but the budget ran out: reasoning models spent it

@@ -12,7 +12,13 @@ def utcnow_iso():
 
 
 def item_key(item):
-    return (item.get("type"), item.get("ip"), item.get("port"), item.get("model", ""))
+    t = item.get("type")
+    if t == "llm":
+        # one catch per host+model: the same gateway answering on several
+        # ports (443 + 8000 + 9000, or a proxy port) spammed one Telegram
+        # message per port; a different model on the same host still counts
+        return (t, item.get("ip"), item.get("model", ""))
+    return (t, item.get("ip"), item.get("port"), item.get("model", ""))
 
 
 class Store:

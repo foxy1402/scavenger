@@ -64,9 +64,18 @@ async def run():
     cleanup = await selftest.start_mocks()
     plain_cleanup = await selftest.start_plain_mocks()
     try:
+        # deterministic geo: stub the country lookup (no external calls)
+        from app import probes
+
+        async def _fake_country(session, ip):
+            return "ZZ"
+
+        probes._lookup_country = _fake_country
+
         # 1. probes against live mocks (CONNECT + TLS must succeed)
         s = await probe_socks5(session, "127.0.0.1", selftest.SOCKS5_PORT, cfg)
         check("probe_socks5", s is not None and s.get("egress") == selftest.MOCK_EGRESS, repr(s))
+        check("probe_country", s is not None and s.get("country") == "ZZ", repr(s))
         h = await probe_http(session, "127.0.0.1", selftest.HTTP_PROXY_PORT, cfg)
         check("probe_http", h is not None and h.get("egress") == selftest.MOCK_EGRESS, repr(h))
 
@@ -90,6 +99,40 @@ async def run():
                                  "auth": "Bearer", "captured_at": "now"})
         check("catch_shows_auth", "auth     Bearer (empty)" in rendered,
               repr(rendered))
+        check("catch_shows_country",
+              "egress   198.51.100.1 (ZZ)" in format_catch(
+                  {"type": "socks5", "ip": "1.2.3.4", "port": 8888,
+                   "egress": "198.51.100.1", "country": "ZZ",
+                   "captured_at": "now"}))
+
+        # ghost gateway: a canned greeting for any input must be rejected,
+        # and accepted again when LLM_REQUIRE_ECHO=0
+        ghost_app = web.Application()
+
+        async def _ghost_models(request):
+            return web.json_response({"data": [{"id": "gpt-3.5-turbo-0613"}]})
+
+        async def _ghost_chat(request):
+            return web.json_response({"choices": [{"message": {
+                "role": "assistant",
+                "content": "Hello! I'm doing well, thank you. How about you?"}}]})
+
+        ghost_app.router.add_get("/v1/models", _ghost_models)
+        ghost_app.router.add_post("/v1/chat/completions", _ghost_chat)
+        ghost_runner = web.AppRunner(ghost_app)
+        await ghost_runner.setup()
+        await web.TCPSite(ghost_runner, "127.0.0.1", 11091).start()
+        try:
+            g = await probe_llm(session, "127.0.0.1", 11091, cfg)
+            os.environ["LLM_REQUIRE_ECHO"] = "0"
+            cfg_ghost = Config()
+            os.environ.pop("LLM_REQUIRE_ECHO")
+            g2 = await probe_llm(session, "127.0.0.1", 11091, cfg_ghost)
+        finally:
+            await ghost_runner.cleanup()
+        check("llm_ghost_rejected", g is None, repr(g))
+        check("llm_ghost_kept_when_filter_off",
+              g2 is not None and "doing well" in g2.get("reply", ""), repr(g2))
 
         # root-path gateway (no /v1 prefix): caught via the bare-base fallback
         root_app = web.Application()
@@ -99,7 +142,7 @@ async def run():
 
         async def _root_chat(request):
             return web.json_response({"choices": [{"message": {"role": "assistant",
-                                                               "content": "root reply"}}]})
+                                                               "content": "probe-ok from the root layout"}}]})
 
         root_app.router.add_get("/models", _root_models)
         root_app.router.add_post("/chat/completions", _root_chat)
@@ -133,7 +176,7 @@ async def run():
             {"type": "llm", "ip": "127.0.0.1", "port": selftest.LLM_PORT,
              "provider": "selftest", "source": "selftest",
              "api_base": f"http://127.0.0.1:{selftest.LLM_PORT}/v1",
-             "model": "mock-llm-1", "reply": "Hello! I am the mock model.",
+             "model": "mock-llm-1", "reply": "probe-ok — mock model replying.",
              "captured_at": now},
             {"type": "llm", "ip": "127.0.0.1", "port": 11089,
              "provider": "selftest", "source": "selftest",
@@ -201,6 +244,34 @@ async def run():
                                               "text": "/start"}}]
         await bot.poll_once()
         check("start_guard", bot.chat_id == 42, repr(bot.chat_id))
+
+        # 10. LLM catches dedupe per host+model (multi-port = one catch),
+        # proxies keep the port in their key
+        dedupe_store = Store(os.path.join(tmp, "dedupe.jsonl"))
+        check("llm_first_catch",
+              await dedupe_store.add({"type": "llm", "ip": "10.0.0.9",
+                                      "port": 8000, "model": "m1"}))
+        check("llm_dedupe_same_model_other_port",
+              not await dedupe_store.add({"type": "llm", "ip": "10.0.0.9",
+                                          "port": 9000, "model": "m1"}))
+        check("llm_dedupe_other_model",
+              await dedupe_store.add({"type": "llm", "ip": "10.0.0.9",
+                                      "port": 9000, "model": "m2"}))
+        check("proxy_dedupe_keeps_port",
+              await dedupe_store.add({"type": "http_proxy", "ip": "10.0.0.9",
+                                      "port": 8000})
+              and await dedupe_store.add({"type": "http_proxy", "ip": "10.0.0.9",
+                                          "port": 9000}))
+
+        # 11. autoscaler can read this container's limits and its own usage
+        from app import autoscaler
+        check("autoscaler_metrics",
+              autoscaler.available_cores() > 0
+              and autoscaler.memory_limit_bytes() > 0
+              and autoscaler.rss_bytes() > 0,
+              f"cores={autoscaler.available_cores()} "
+              f"mem={autoscaler.memory_limit_bytes()} "
+              f"rss={autoscaler.rss_bytes()}")
     finally:
         await session.close()
         await cleanup()

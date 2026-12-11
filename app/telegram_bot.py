@@ -14,6 +14,13 @@ MAX_LEN = 4000
 EXPORT_TEXT_LIMIT = 3500
 
 
+def _egress_txt(item):
+    """'1.2.3.4 (BR)' when the egress country is known, else '1.2.3.4'."""
+    ip = item.get("egress") or "?"
+    cc = item.get("country")
+    return f"{ip} ({cc})" if cc else ip
+
+
 def format_catch(item):
     where = f"{item.get('source', '?')}/{item.get('provider', '-')}"
     stamp = item.get("captured_at", "")
@@ -21,13 +28,13 @@ def format_catch(item):
     if t == "socks5":
         lines = ["🔓 CATCH — SOCKS5 PROXY (https-verified)",
                  f"addr     {item.get('ip')}:{item.get('port')}",
-                 f"egress   {item.get('egress') or '?'}",
+                 f"egress   {_egress_txt(item)}",
                  f"where    {where}",
                  f"captured {stamp}"]
     elif t == "http_proxy":
         lines = ["🔓 CATCH — HTTP PROXY (https-verified)",
                  f"addr     {item.get('ip')}:{item.get('port')}",
-                 f"egress   {item.get('egress') or '?'}",
+                 f"egress   {_egress_txt(item)}",
                  f"where    {where}",
                  f"captured {stamp}"]
     else:
@@ -79,7 +86,7 @@ def format_export(items):
             else:
                 scheme = "socks5" if key == "socks5" else "http"
                 parts.append(f"{scheme}://{i.get('ip')}:{i.get('port')}"
-                             f"  egress={i.get('egress') or '?'} (https)"
+                             f"  egress={_egress_txt(i)} (https)"
                              f"  ({where})  {stamp}")
         parts.append("")
     return "\n".join(parts).strip()
@@ -330,8 +337,19 @@ class TelegramBot:
                  f"uptime    {up // 3600}h{(up % 3600) // 60}m{up % 60}s",
                  f"catches   {total} ({counts})"]
         for g in self.groups:
-            lines.append(f"{g.name:<12} workers={g.workers} units={g.units_done} "
-                         f"checks={g.checks_done} catches={g.catches}")
+            lines.append(f"{g.name:<12} workers={g.workers} conc={g.concurrency} "
+                         f"units={g.units_done} checks={g.checks_done} "
+                         f"catches={g.catches}")
+        u = self.stats.usage
+        if u:
+            mb = 1 << 20
+            lines.append(
+                f"usage       cpu {u.get('cpu', 0) * 100:.0f}% of "
+                f"{u.get('cores', 1):.2f} cores (target {u.get('cpu_target', 0):.0f}%)"
+                f" · ram {u.get('ram', 0) / mb:.0f}/{u.get('mem_limit', mb) / mb:.0f}MB "
+                f"({u.get('ram', 0) / max(1, u.get('mem_limit', mb)) * 100:.0f}%, "
+                f"target {u.get('ram_target', 0):.0f}%)"
+                f" · conc={u.get('conc', 0)}")
         if self.stats.feed_sizes:
             feeds = ", ".join(f"{p} {n}" for p, n in sorted(self.stats.feed_sizes.items()))
             lines.append(f"feeds       {feeds}")

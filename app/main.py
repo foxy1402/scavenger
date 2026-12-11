@@ -8,6 +8,7 @@ import time
 import aiohttp
 from aiohttp import web
 
+from app.autoscaler import Autoscaler
 from app.config import Config
 from app.ranges import CloudRangePool, ResidentialPool
 from app.scanners import ScannerGroup
@@ -53,6 +54,17 @@ async def amain():
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = Config()
+    if cfg.usage_target:
+        # percentage-driven mode: worker counts are fixed and generous, the
+        # autoscaler owns concurrency (manual counts are ignored on purpose)
+        cfg.check_concurrency = cfg.AUTO_INITIAL_CONCURRENCY
+        cloud_workers = res_workers = cfg.AUTO_WORKERS_PER_GROUP
+        log.info("usage-target mode: USAGE_TARGET=%d%% RAM_TARGET=%d%% — "
+                 "auto-tuning concurrency (CLOUD_SCANNERS / "
+                 "RESIDENTIAL_SCANNERS / CHECK_CONCURRENCY are ignored)",
+                 cfg.usage_target, cfg.ram_target)
+    else:
+        cloud_workers, res_workers = cfg.cloud_scanners, cfg.residential_scanners
     os.makedirs(cfg.data_dir, exist_ok=True)
     store = Store(os.path.join(cfg.data_dir, "catches.jsonl"))
     if store.items:
@@ -64,7 +76,7 @@ async def amain():
     log.info("scavenger starting | ports=%s providers=%s cloud_workers=%d "
              "res_workers=%d concurrency=%d data_dir=%s selftest=%s telegram=%s",
              ",".join(map(str, cfg.scan_ports)), ",".join(cfg.providers),
-             cfg.cloud_scanners, cfg.residential_scanners, cfg.check_concurrency,
+             cloud_workers, res_workers, cfg.check_concurrency,
              cfg.data_dir, cfg.selftest,
              "on" if cfg.telegram_token else "off")
 
@@ -94,6 +106,7 @@ async def amain():
         from app import selftest
         cfg.scan_ports = selftest.mock_ports()
         cfg.sample_per_24 = 1
+        cfg.geo_lookup = False  # no external geo calls in the self-test
         cleanup = await selftest.start_mocks()
         log.info("selftest mocks up on 127.0.0.1:%d:%d:%d",
                  selftest.SOCKS5_PORT, selftest.HTTP_PROXY_PORT, selftest.LLM_PORT)
@@ -117,11 +130,14 @@ async def amain():
             await asyncio.sleep(5)
         groups = [
             ScannerGroup("cloud", cfg, cloud_pool, store, bot, stats,
-                         cfg.cloud_scanners),
+                         cloud_workers),
             ScannerGroup("residential", cfg, ResidentialPool(), store, bot, stats,
-                         cfg.residential_scanners),
+                         res_workers),
         ]
         bot.groups = groups
+        if cfg.usage_target:
+            tasks.append(_watch(asyncio.create_task(
+                Autoscaler(cfg, groups, stats).run(stop))))
         for g in groups:
             tasks.append(_watch(asyncio.create_task(g.run(session, stop))))
 

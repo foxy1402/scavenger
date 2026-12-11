@@ -8,7 +8,8 @@ entirely by environment variables, hunts the internet in the background:
    **HTTPS-verified**: the probe opens a real `CONNECT` tunnel to port 443 and
    completes a full TLS handshake through it, so a catch actually works for
    modern TLS sites and apps. Plain-HTTP-only proxies (which can't carry
-   HTTPS) are not caught.
+   HTTPS) are not caught. The catch also records the **egress country** of the
+   exit IP (keyless HTTPS geo lookup, `GEO_LOOKUP=0` to skip).
 2. **Weakly configured LLM gateways** — anything serving a `GET /models` endpoint
    (under the standard `/v1` prefix, or at the bare root in rare cases) that
    returns a model list is probed with a `reply probe-ok` chat completion —
@@ -108,13 +109,19 @@ Per sampled `ip:port` (default 15 ports, including LLM-gateway ports **20128** a
   `{"messages":[{"role":"user","content":"reply probe-ok"}]}`, `max_tokens=LLM_MAX_TOKENS`
   (default 256 — big enough that reasoning models don't burn the whole budget
   thinking before answering). Counted as a catch:
-  - 200 with a non-empty reply (`status: ok`),
+  - 200 with a reply that **reacts to the probe** — the reply must contain
+    `probe-ok` (case/punctuation tolerant: `Probe-OK.`, `probe_ok`, `probe ok`
+    all count). Gateways serving a canned greeting for any input ("Hello! How
+    can I help you today?") are ghost fronts with no real model behind them and
+    are **not** caught. Set `LLM_REQUIRE_ECHO=0` to catch them again
+    (`status: ok`),
   - **429** — rate-limited, i.e. the gateway dispatched the request upstream
     (`status: 429`),
   - 200 with an empty reply and `finish_reason: length` — a reasoning model that
     spent the whole budget thinking (`status: length`).
 
-Catches are deduped by (type, ip, port, model), appended to the JSONL, logged, and
+Catches are deduped — proxies by (type, ip, port), LLM gateways by (type, ip,
+model) so one host answering on several ports is a single catch — appended to the JSONL, logged, and
 sent to Telegram immediately (failed sends and documents are buffered up to
 100 entries and retried on the next poll).
 
@@ -254,14 +261,18 @@ bot makes a slow, polite pass; raise the knobs for more coverage.
 | `PORT`                 | `8080`                        | web port (PaaS sets this)                           |
 | `TELEGRAM_BOT_TOKEN`   | —                             | your bot token (log-only mode without it)           |
 | `TELEGRAM_CHAT_ID`     | —                             | your chat uid; `/start` binds if unset              |
-| `CLOUD_SCANNERS`       | `1`                           | cloud worker loops                                  |
+| `USAGE_TARGET`         | — (manual mode)               | percent of the container's CPU quota to hold (e.g. `90`); enables the autoscaler, which ignores the three manual counts below |
+| `RAM_TARGET`           | `USAGE_TARGET - 10` (max 88)  | percent of the container's memory limit to hold     |
+| `CLOUD_SCANNERS`       | `1`                           | cloud worker loops (manual mode only)               |
 | `RESIDENTIAL_SCANNERS` | `1`                           | residential worker loops                            |
-| `CHECK_CONCURRENCY`    | `50`                          | concurrent probes per scanner group                 |
+| `CHECK_CONCURRENCY`    | `50`                          | concurrent probes per scanner group (manual mode; the autoscaler drives this in usage-target mode) |
 | `SCAN_PORTS`           | 20 ports (see `.env.example`) | ports probed on every sampled IP, incl. LLM-gateway ports 20128/20130 and Gradio 7860 |
 | `SAMPLE_PER_24`        | `2`                           | random IPs probed inside each /24                   |
 | `PROVIDERS`            | all 20 (see `.env.example`)   | cloud feeds to use                                  |
 | `LLM_TEST_API_KEY`     | `test`                        | sent as `Bearer <key>` in one probe variant; a bare `Bearer` (empty token) variant is always probed too |
 | `LLM_MAX_TOKENS`       | `256`                         | probe-completion budget; reasoning models may spend tokens before answering |
+| `LLM_REQUIRE_ECHO`     | `1`                           | only catch gateways whose reply echoes `probe-ok` (ghost filter) |
+| `GEO_LOOKUP`           | `1`                           | resolve egress country for proxy catches            |
 | `CONNECT_TIMEOUT`      | `2.5`                         | seconds                                             |
 | `PROBE_TIMEOUT`        | `6`                           | seconds                                             |
 | `CHAT_TIMEOUT`         | `30`                          | seconds (LLM completions can be slow)               |
