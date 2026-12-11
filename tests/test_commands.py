@@ -273,6 +273,60 @@ async def run():
               f"mem={autoscaler.memory_limit_bytes()} "
               f"rss={autoscaler.rss_bytes()}")
 
+        # 11b. autoscaler policy: no tuning cap, RAM/CPU both watched
+        check("autoscale_ramp_fast",
+              autoscaler.next_concurrency(100, 0.20, 0.10, 0.90, 0.80, 10**9) == 151,
+              str(autoscaler.next_concurrency(100, 0.20, 0.10, 0.90, 0.80, 10**9)))
+        check("autoscale_ramp_gentle",
+              autoscaler.next_concurrency(100, 0.75, 0.10, 0.90, 0.80, 10**9) == 115,
+              str(autoscaler.next_concurrency(100, 0.75, 0.10, 0.90, 0.80, 10**9)))
+        check("autoscale_holds_at_target",
+              autoscaler.next_concurrency(100, 0.90, 0.10, 0.90, 0.80, 10**9) == 100)
+        check("autoscale_backs_off_on_cpu",
+              autoscaler.next_concurrency(100, 0.97, 0.10, 0.90, 0.80, 10**9) == 75)
+        check("autoscale_backs_off_on_ram",
+              autoscaler.next_concurrency(100, 0.50, 0.95, 0.90, 0.80, 10**9) == 75)
+        check("autoscale_no_tuning_cap",
+              autoscaler.next_concurrency(100_000, 0.10, 0.10, 0.90, 0.80, 10**9)
+              == 150_001,
+              "concurrency must keep growing past any fixed number")
+        check("autoscale_clamped_by_ceiling_only",
+              autoscaler.next_concurrency(2000, 0.10, 0.10, 0.90, 0.80, 1500) == 1500)
+        check("ceiling_not_hardcoded_1500",
+              autoscaler.concurrency_ceiling() != 1500,
+              f"ceiling={autoscaler.concurrency_ceiling()} "
+              f"fd={autoscaler.fd_limit()}")
+        check("ceiling_fd_derived",
+              autoscaler.concurrency_ceiling() > 1500
+              or autoscaler.fd_limit() < 7000,
+              f"ceiling={autoscaler.concurrency_ceiling()} "
+              f"fd={autoscaler.fd_limit()}")
+        check("workers_track_concurrency",
+              autoscaler.workers_for(8000, 40) * 40 >= 8000
+              and autoscaler.workers_for(1500, 40) == 57
+              and autoscaler.workers_for(4, 40) == autoscaler.MIN_WORKERS_PER_GROUP,
+              f"{autoscaler.workers_for(8000, 40)}/"
+              f"{autoscaler.workers_for(1500, 40)}/"
+              f"{autoscaler.workers_for(4, 40)}")
+
+        # 11c. the pump really grows and shrinks at runtime
+        from app.scanners import ScannerGroup
+        pump_stop = asyncio.Event()
+        pump = ScannerGroup("pump", cfg, selftest.MockPool(), store, bot, stats,
+                            workers=2)
+        pump_task = asyncio.create_task(pump.run(session, pump_stop))
+        await asyncio.sleep(0.3)
+        started = len(pump._worker_tasks)
+        await pump.set_workers(8)
+        grown = len(pump._worker_tasks)
+        await pump.set_workers(3)
+        shrunk = len(pump._worker_tasks)
+        pump_stop.set()
+        await asyncio.wait_for(pump_task, 10)
+        check("pump_resize",
+              started == 2 and grown == 8 and shrunk == 3,
+              f"{started}/{grown}/{shrunk}")
+
         # 12. usage-target fallback: unreadable limits -> manual knobs win
         from app.main import _resolve_tuning
         real_cores = autoscaler.available_cores

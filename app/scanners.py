@@ -28,6 +28,9 @@ class ScannerGroup:
         self.units_done = 0
         self.checks_done = 0
         self.catches = 0
+        self._worker_tasks = None  # set by run(); None = not started yet
+        self._session = None
+        self._stop = None
 
     def set_concurrency(self, n):
         """Resize the probe semaphore at runtime (autoscaler hook). Tasks
@@ -39,19 +42,51 @@ class ScannerGroup:
         self.concurrency = n
         self.sem = asyncio.Semaphore(n)
 
+    async def set_workers(self, n):
+        """Grow/shrink the worker pump at runtime (autoscaler hook).
+
+        Workers only exist to keep the semaphore saturated: each one parks a
+        whole unit of checks on it and waits. If the pump is smaller than
+        concurrency / checks-per-unit, the pump becomes the real cap and the
+        autoscaler can never reach its CPU target — so the two are sized
+        together. Shrinking cancels and reaps the surplus workers here;
+        growth just adds tasks.
+        """
+        n = max(1, int(n))
+        self.workers = n
+        tasks = self._worker_tasks
+        if tasks is None:  # not started yet: run() spawns this many
+            return
+        while len(tasks) > n:
+            t = tasks.pop()
+            t.cancel()
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                log.warning("%s worker exited with %r", self.name, e)
+        while len(tasks) < n:
+            tasks.append(asyncio.create_task(
+                self._worker(self._session, self._stop),
+                name=f"{self.name}-worker-{len(tasks)}"))
+
     async def run(self, session, stop):
-        tasks = [asyncio.create_task(self._worker(session, stop),
-                                     name=f"{self.name}-worker-{i}")
-                 for i in range(self.workers)]
+        self._session, self._stop = session, stop
+        self._worker_tasks = []
+        await self.set_workers(self.workers)
         refresher = (asyncio.create_task(self._refresher(session, stop))
                      if isinstance(self.pool, CloudRangePool) else None)
-        all_tasks = tasks + ([refresher] if refresher else [])
         try:
             await stop.wait()
         finally:
-            for t in all_tasks:
+            # the pump may have grown since run() started: take the live list
+            live = list(self._worker_tasks)
+            if refresher:
+                live.append(refresher)
+            for t in live:
                 t.cancel()
-            await asyncio.gather(*all_tasks, return_exceptions=True)
+            await asyncio.gather(*live, return_exceptions=True)
 
     async def _refresher(self, session, stop):
         while True:

@@ -15,26 +15,51 @@ not of the host's cores:
   ram  — /sys/fs/cgroup/memory.max (v2) or memory.limit_in_bytes (v1) for
          the limit, /proc/self/statm RSS for usage
 
-Control loop: one sample every INTERVAL_S, slow ramp up (x1.15) inside a
-hysteresis band, fast ramp down (x0.75) — memory readings lag reality, so
-backing off quickly matters more than probing the exact ceiling. A hard
-CPU-side effect of the design: worker counts are fixed (generous), only
-the concurrency semaphore of each group is resized, which is a safe
-runtime knob (acquire/release pairs stay on the same object).
+Control loop: one sample every INTERVAL_S; ramp up quickly (x1.5) while far
+below target, gently (x1.15) inside the hysteresis band, and back off
+(x0.75) above it — memory readings lag reality, so backing off quickly
+matters more than probing the exact ceiling.
+
+There is deliberately **no tuning cap** on concurrency: the loop keeps
+raising it until the CPU target is met, so it finds the instance's own
+optimum instead of an arbitrary number. Two real limits remain, and both
+are physical rather than chosen:
+
+  ram  — the RAM target is a hard guard; on a small instance it binds
+         first (concurrency stops growing, CPU may stay under target, and
+         that is correct: an OOM kill is a SIGKILL and would skip the
+         shutdown Telegram backup)
+  fds  — the process file-descriptor limit (each in-flight check holds up
+         to two raw sockets, plus the shared aiohttp pool). When this binds
+         the loop says so loudly, because it is the one limit that cannot
+         be met by waiting.
+
+Workers stay fixed and generous: each worker keeps ~40 checks queued, so
+only the group concurrency semaphore is resized at runtime (acquire/release
+pairs stay on the same object, which makes it a safe knob to swap).
 """
 import asyncio
 import logging
 import os
+import resource
 import time
 
 log = logging.getLogger("scavenger.autoscaler")
 
 MIN_CONC = 4
-MAX_CONC = 1500
+MIN_WORKERS_PER_GROUP = 4
+MAX_WORKERS_PER_GROUP = 2048
+WORKER_SLACK = 1.5  # keep the pump comfortably ahead of the semaphore
+# not a tuning knob: just a guard against absurd integers. The controller
+# finds its own equilibrium — the RAM target is the practical ceiling on
+# small instances, the FD limit on any instance (one check holds up to two
+# raw sockets, plus the shared aiohttp pool).
+SAFETY_MAX_CONC = 100_000
 WARMUP_S = 90      # let pool/feed startup settle before measuring
 INTERVAL_S = 30
 BAND = 0.08        # hysteresis: only ramp up while this far below target
 DOWN_MARGIN = 0.05  # back off once this far above target
+FAST_RAMP_AT = 0.25  # this far below target: grow fast instead of gently
 
 
 def _read(path):
@@ -114,6 +139,65 @@ def cpu_seconds():
         return 0.0
 
 
+def fd_limit():
+    """Soft limit on open file descriptors (0 when unlimited/unknown)."""
+    try:
+        soft = int(resource.getrlimit(resource.RLIMIT_NOFILE)[0])
+    except (ValueError, OSError, AttributeError):
+        return 0
+    return soft if soft > 0 else 0
+
+
+def concurrency_ceiling():
+    """Highest concurrency worth attempting on this container.
+
+    Not a tuning decision: an in-flight check can hold two raw sockets
+    (SOCKS5 + HTTP proxy) plus the shared aiohttp pool, so past the FD
+    limit checks would fail with EMFILE and scanning would degrade
+    silently. Everything else is left to the RAM target and the CPU loop.
+    """
+    limit = fd_limit()
+    if limit <= 0:
+        return SAFETY_MAX_CONC
+    return min(SAFETY_MAX_CONC, max(MIN_CONC, (limit - 512) // 4))
+
+
+def next_concurrency(conc, cpu_ratio, ram_ratio, cpu_target, ram_target, ceiling):
+    """One control step. Pure function so the policy stays testable.
+
+    Grow while either target still has headroom (RAM headroom is the only
+    thing that stops growth when the CPU target is out of reach); shrink as
+    soon as either metric overshoots; otherwise hold. The step is larger
+    the further below target we are, so a fresh container converges in a
+    few samples instead of half an hour.
+    """
+    head = min(cpu_target - cpu_ratio, ram_target - ram_ratio)
+    if head > FAST_RAMP_AT:
+        new = int(conc * 1.5) + 1
+    elif head > BAND:
+        new = int(conc * 1.15) + 1
+    elif cpu_ratio > cpu_target + DOWN_MARGIN or \
+            ram_ratio > ram_target + DOWN_MARGIN:
+        new = int(conc * 0.75)
+    else:
+        new = conc
+    return max(MIN_CONC, min(new, ceiling))
+
+
+def workers_for(conc, checks_per_unit):
+    """Worker pump size that can actually keep `conc` checks in flight.
+
+    Each worker parks one whole unit (sampled IPs x ports) on the semaphore
+    and waits for it, so `conc / checks_per_unit` workers suffice in theory
+    — the slack absorbs the gap while a worker fetches its next unit.
+    Without this coupling the semaphore target is unreachable: the pump,
+    not the semaphore, becomes the cap.
+    """
+    per = max(1, checks_per_unit)
+    want = int(conc / per * WORKER_SLACK) + 1
+    return max(MIN_WORKERS_PER_GROUP, min(MAX_WORKERS_PER_GROUP, want))
+
+
 class Autoscaler:
     """Resizes each group's concurrency to hold CPU/RAM near the targets."""
 
@@ -123,14 +207,20 @@ class Autoscaler:
         self.stats = stats
         self.cores = available_cores()
         self.mem_limit = memory_limit_bytes()
+        self.ceiling = concurrency_ceiling()
         self.cpu_target = cfg.usage_target / 100.0
         self.ram_target = cfg.ram_target / 100.0
         self.conc = max(MIN_CONC, cfg.check_concurrency)
+        self.per_unit = max(1, cfg.sample_per_24 * max(1, len(cfg.scan_ports)))
+        self._ceiling_warned = False
 
-    def _apply(self, conc):
+    async def _apply(self, conc):
         self.conc = conc
+        workers = workers_for(conc, self.per_unit)
         for g in self.groups:
             g.set_concurrency(conc)
+            await g.set_workers(workers)
+        return workers
 
     async def run(self, stop):
         if self.cores <= 0 or self.mem_limit <= 0:
@@ -138,9 +228,11 @@ class Autoscaler:
                         "limits (cores=%s mem=%s) — keeping concurrency=%d",
                         self.cores, self.mem_limit, self.conc)
             return
-        log.info("autoscale: %.2f cores / %dMB limit — targets cpu %.0f%% ram %.0f%%",
+        log.info("autoscale: %.2f cores / %dMB limit — targets cpu %.0f%% ram %.0f%%"
+                 " — concurrency ceiling %d (fd limit %s, no tuning cap)",
                  self.cores, self.mem_limit // (1 << 20),
-                 self.cpu_target * 100, self.ram_target * 100)
+                 self.cpu_target * 100, self.ram_target * 100,
+                 self.ceiling, fd_limit() or "unlimited")
         try:
             await asyncio.wait_for(stop.wait(), timeout=WARMUP_S)
             return
@@ -160,23 +252,32 @@ class Autoscaler:
             last_cpu, last_t = used, now
             ram = rss_bytes()
             ram_ratio = ram / self.mem_limit
-            if cpu_ratio < self.cpu_target - BAND and ram_ratio < self.ram_target - BAND:
-                new = min(MAX_CONC, int(self.conc * 1.15) + 1)
-            elif cpu_ratio > self.cpu_target + DOWN_MARGIN or \
-                    ram_ratio > self.ram_target + DOWN_MARGIN:
-                new = max(MIN_CONC, int(self.conc * 0.75))
-            else:
-                new = self.conc
+            old = self.conc
+            new = next_concurrency(self.conc, cpu_ratio, ram_ratio,
+                                   self.cpu_target, self.ram_target,
+                                   self.ceiling)
             self.stats.usage = {
                 "cpu": cpu_ratio, "cores": self.cores,
                 "ram": ram, "mem_limit": self.mem_limit,
-                "conc": new, "cpu_target": self.cpu_target * 100,
+                "conc": new, "ceiling": self.ceiling,
+                "workers": workers_for(new, self.per_unit),
+                "cpu_target": self.cpu_target * 100,
                 "ram_target": self.ram_target * 100,
             }
             if new != self.conc:
-                old = self.conc
-                self._apply(new)
-                log.info("autoscale: concurrency %d → %d (cpu %.0f%% ram %.0f%%%s)",
-                         old, new, cpu_ratio * 100, ram_ratio * 100,
+                workers = await self._apply(new)
+                log.info("autoscale: concurrency %d → %d, workers/group %d "
+                         "(cpu %.0f%% ram %.0f%%%s)",
+                         old, new, workers, cpu_ratio * 100, ram_ratio * 100,
                          " [ram-bound]" if ram_ratio > self.ram_target - BAND
                          and cpu_ratio < self.cpu_target - BAND else "")
+            elif new == self.ceiling and cpu_ratio < self.cpu_target - BAND \
+                    and not self._ceiling_warned:
+                # the one limit waiting cannot fix: say it once, loudly
+                self._ceiling_warned = True
+                log.warning(
+                    "autoscale: concurrency ceiling %d reached (fd limit %s) "
+                    "but cpu is only %.0f%% of the %.0f%% target — raise the "
+                    "container's nofile limit (ulimits) to go higher",
+                    self.ceiling, fd_limit() or "unlimited", cpu_ratio * 100,
+                    self.cpu_target * 100)

@@ -281,6 +281,31 @@ bot makes a slow, polite pass; raise the knobs for more coverage.
 | `PAGE_TITLE` / `PAGE_CONTENT` | "Coming soon" / …       | camouflage page text                                |
 | `SELFTEST`             | `0`                           | `1` = run mock end-to-end self test and exit 0/1    |
 
+### Usage-target mode (`USAGE_TARGET`)
+
+There is **no concurrency cap** to tune: after a 90 s warmup the autoscaler
+samples the container's own CPU/RAM every 30 s and keeps raising concurrency —
+fast while it is far below the target, gently near it — until CPU sits at
+`USAGE_TARGET`. It finds the instance's own optimum instead of you redeploying
+to guess a number. `SCAN_PORTS`/`SAMPLE_PER_24` still matter: the worker pump is
+resized along with concurrency (one worker parks a whole unit of checks on the
+semaphore), so a bigger port list means fewer workers for the same concurrency.
+
+Two real limits remain, both physical rather than chosen:
+
+* **RAM** — `RAM_TARGET` is a hard guard and the first thing to bind on a small
+  instance. If RAM reaches it, concurrency stops growing (and backs off above
+  it) even when CPU is still under target. That is intentional: an OOM kill is a
+  `SIGKILL` and would skip the shutdown Telegram backup. With plenty of RAM
+  headroom the RAM dimension simply never interferes.
+* **file descriptors** — every in-flight check can hold two raw sockets. If the
+  nofile limit binds before the CPU target is met, the log says so loudly
+  (`concurrency ceiling … reached`); raise `ulimits`/`nofile` on the container
+  to go higher.
+
+`/status` shows the live picture: `cpu X% of N cores (target T%) · ram A/BMB
+(P%, target R%) · conc=C/ceiling workers=W`.
+
 ## Self test
 
 ```bash

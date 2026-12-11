@@ -38,9 +38,9 @@ class Config:
     DEFAULT_PROVIDERS = ("aws,azure,gcp,oci,hetzner,cloudflare,digitalocean,"
                          "alibaba,tencent,vultr,linode,fastly,ovh,scaleway,"
                          "upcloud,ionos,yandex,ibm,contabo,leaseweb")
-    # usage-target mode: the autoscaler starts here and ramps to the target.
-    # Each worker keeps ~40 checks in flight, so 48 workers per group can
-    # saturate the autoscaler's upper concurrency bound.
+    # usage-target mode: these are only the starting point — the autoscaler
+    # ramps concurrency to the usage target and resizes the worker pump with
+    # it (one worker parks a whole unit, ~40 checks, on the semaphore).
     AUTO_INITIAL_CONCURRENCY = 40
     AUTO_WORKERS_PER_GROUP = 48
 

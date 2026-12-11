@@ -349,7 +349,8 @@ class TelegramBot:
                 f" · ram {u.get('ram', 0) / mb:.0f}/{u.get('mem_limit', mb) / mb:.0f}MB "
                 f"({u.get('ram', 0) / max(1, u.get('mem_limit', mb)) * 100:.0f}%, "
                 f"target {u.get('ram_target', 0):.0f}%)"
-                f" · conc={u.get('conc', 0)}")
+                f" · conc={u.get('conc', 0)}/{u.get('ceiling', 0)}"
+                f" workers={u.get('workers', 0)}")
         if self.stats.feed_sizes:
             feeds = ", ".join(f"{p} {n}" for p, n in sorted(self.stats.feed_sizes.items()))
             lines.append(f"feeds       {feeds}")
