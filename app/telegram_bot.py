@@ -282,7 +282,10 @@ class TelegramBot:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                log.warning("telegram poll error: %s", e)
+                # a blank message is a real signal: bare TimeoutError (the
+                # request waited past its budget) — name the class when the
+                # exception has no text, or it reads as a mystery
+                log.warning("telegram poll error: %s", e or type(e).__name__)
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=3)
                     return
