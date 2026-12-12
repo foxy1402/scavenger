@@ -21,6 +21,28 @@ log = logging.getLogger("scavenger")
 
 _selftest_ok = False
 
+# the bot's own pool: it never shares a connector with the scanners, so a
+# scanner pool busy with tens of thousands of probes can never delay a
+# /status reply or a catch message (they used to queue behind the probes and
+# time out once concurrency climbed)
+BOT_POOL_LIMIT = 8
+
+
+def make_sessions():
+    """(scanner session, bot session) — two pools on purpose.
+
+    The scanner session is sized from the container's FD budget; the bot
+    session is tiny and private, so Telegram latency is independent of how
+    many probes are in flight.
+    """
+    scan = aiohttp.ClientSession(
+        connector=aiohttp.TCPConnector(limit=autoscaler.http_pool_limit(),
+                                       ttl_dns_cache=600))
+    bot = aiohttp.ClientSession(
+        connector=aiohttp.TCPConnector(limit=BOT_POOL_LIMIT,
+                                       ttl_dns_cache=600))
+    return scan, bot
+
 
 async def _selftest_watchdog(stats, stop, timeout_s):
     global _selftest_ok
@@ -81,6 +103,9 @@ async def amain():
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = Config()
+    soft, hard = autoscaler.raise_fd_limit()
+    if hard > soft:
+        log.info("raised nofile limit %d → %d", soft, hard)
     autoscale, cloud_workers, res_workers = _resolve_tuning(cfg)
     os.makedirs(cfg.data_dir, exist_ok=True)
     store = Store(os.path.join(cfg.data_dir, "catches.jsonl"))
@@ -97,13 +122,16 @@ async def amain():
              cfg.data_dir, cfg.selftest,
              "on" if cfg.telegram_token else "off")
 
-    connector = aiohttp.TCPConnector(limit=400, ttl_dns_cache=600)
-    session = aiohttp.ClientSession(connector=connector)
+    session, bot_session = make_sessions()
+    if not cfg.llm_concurrency:  # keep the LLM fan-out inside the HTTP pool
+        cfg.llm_concurrency = max(64, autoscaler.http_pool_limit() // 4)
+    log.info("http pools: scanners limit=%d, bot limit=%d, llm probe gate=%d",
+             autoscaler.http_pool_limit(), BOT_POOL_LIMIT, cfg.llm_concurrency)
     bot = TelegramBot(cfg, store, [], stats)
-    bot.session = session
+    bot.session = session          # revalidation probes use the scan pool
     if cfg.telegram_token:
-        bot.transport = RealTransport(session, cfg.telegram_token)
-
+        # the bot gets its own pool: Telegram must never queue behind probes
+        bot.transport = RealTransport(bot_session, cfg.telegram_token)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -177,6 +205,7 @@ async def amain():
         log.warning("shutdown telegram backup failed: %s", e)
     await web_runner.cleanup()
     await session.close()
+    await bot_session.close()
     if cleanup is not None:
         await cleanup()
     log.info("bye")

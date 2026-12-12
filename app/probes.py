@@ -16,6 +16,26 @@ EGRESS_PORT = 443  # every proxy catch must be able to carry HTTPS
 # _echoes_probe) instead of answering a canned greeting
 PROBE_MESSAGE = "reply probe-ok"
 
+# Admission control for LLM probes. Each one fans out to four HTTP requests
+# (2 schemes x 2 API bases), so without a gate the shared HTTP pool turns
+# into a queue: at high concurrency those requests waited far longer than
+# their own timeouts and the LLM dimension silently stopped finding anything.
+# With the gate, what waits is one cheap task per check instead of a pile of
+# connection requests. Sized by LLM_CONCURRENCY (main.py derives it from the
+# pool when unset: pool / 4, i.e. exactly the fan-out).
+_llm_gate = None
+_llm_gate_size = None
+
+
+def llm_gate(cfg):
+    """Semaphore bounding concurrent LLM probes (see LLM_CONCURRENCY)."""
+    global _llm_gate, _llm_gate_size
+    size = max(1, int(getattr(cfg, "llm_concurrency", 0) or 64))
+    if _llm_gate is None or size != _llm_gate_size:
+        _llm_gate = asyncio.Semaphore(size)
+        _llm_gate_size = size
+    return _llm_gate
+
 
 async def _tcp_connect(ip, port, timeout):
     return await asyncio.wait_for(asyncio.open_connection(ip, port), timeout)
@@ -376,11 +396,20 @@ async def probe_llm(session, ip, port, cfg):
     rare root layout), plus scheme http/https, plus the test key and a bare
     "Bearer" with an empty token; the first hit wins and the working base is
     recorded on the result.
+
+    The whole matrix passes through an admission gate (LLM_CONCURRENCY), so
+    at high concurrency checks wait cheaply here instead of piling requests
+    into the shared HTTP pool past their own timeouts.
     """
-    tasks = [_llm_combo(session, ip, port, scheme, auth, cfg)
-             for scheme in ("http", "https")
-             for auth in _llm_auth_variants(cfg)]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    async with llm_gate(cfg):
+        tasks = [_llm_combo(session, ip, port, scheme, auth, cfg)
+                 for scheme in ("http", "https")
+                 for auth in _llm_auth_variants(cfg)]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    for res in results:
+        if isinstance(res, dict):
+            return res
+    return None
     for res in results:
         if isinstance(res, dict):
             return res

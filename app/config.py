@@ -90,6 +90,10 @@ class Config:
         self.llm_require_echo = _bool("LLM_REQUIRE_ECHO", True)
         # egress country lookup for proxy catches (keyless HTTPS services)
         self.geo_lookup = _bool("GEO_LOOKUP", True)
+        # LLM probes in flight at once (0 = derive from the HTTP pool size);
+        # each probe fans out to four requests, so this is what keeps them
+        # from queueing in the shared pool past their own timeouts
+        self.llm_concurrency = max(0, _int("LLM_CONCURRENCY", 0))
 
     @staticmethod
     def _ports(raw):

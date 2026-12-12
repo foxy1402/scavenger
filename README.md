@@ -273,6 +273,7 @@ bot makes a slow, polite pass; raise the knobs for more coverage.
 | `LLM_MAX_TOKENS`       | `256`                         | probe-completion budget; reasoning models may spend tokens before answering |
 | `LLM_REQUIRE_ECHO`     | `1`                           | only catch gateways whose reply echoes `probe-ok` (ghost filter) |
 | `GEO_LOOKUP`           | `1`                           | resolve egress country for proxy catches            |
+| `LLM_CONCURRENCY`      | auto (HTTP pool ÷ 4)          | LLM gateway probes in flight at once; each probe fans out to four HTTP requests, so this is what keeps them from queueing in the shared pool past their own timeouts. Raise it only if `/status` shows the LLM side idle |
 | `CONNECT_TIMEOUT`      | `2.5`                         | seconds                                             |
 | `PROBE_TIMEOUT`        | `6`                           | seconds                                             |
 | `CHAT_TIMEOUT`         | `30`                          | seconds (LLM completions can be slow)               |
@@ -305,6 +306,18 @@ Two real limits remain, both physical rather than chosen:
 
 `/status` shows the live picture: `cpu X% of N cores (target T%) · ram A/BMB
 (P%, target R%) · conc=C/ceiling workers=W`.
+
+Two details worth knowing when concurrency is high:
+
+* **Telegram has its own HTTP connection pool** (separate from the scanners'),
+  so `/status`, catch messages and the shutdown backup stay responsive no
+  matter how many probes are in flight. Previously they shared one pool and
+  the long poll timed out while queued behind probes.
+* **RAM is measured from the container's cgroup** (`memory.current` minus
+  reclaimable page cache), not from `/proc` RSS. That is the number the kernel
+  OOM killer compares against the limit, and it includes kernel-side socket
+  buffers — where a scanner with tens of thousands of in-flight sockets
+  actually spends memory.
 
 ## Self test
 

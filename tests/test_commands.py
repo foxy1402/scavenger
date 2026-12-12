@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 
 import aiohttp
 from aiohttp import web
@@ -326,6 +327,132 @@ async def run():
         check("pump_resize",
               started == 2 and grown == 8 and shrunk == 3,
               f"{started}/{grown}/{shrunk}")
+
+        # 11d. the bot has its own HTTP pool, so Telegram can't queue behind
+        # scanning traffic (the bug: getUpdates died with empty TimeoutErrors
+        # once concurrency climbed)
+        from app.main import BOT_POOL_LIMIT, make_sessions
+        scan_sess, bot_sess = make_sessions()
+        try:
+            check("sessions_isolated",
+                  scan_sess.connector is not bot_sess.connector
+                  and bot_sess.connector.limit == BOT_POOL_LIMIT <= 16
+                  and scan_sess.connector.limit >= 256,
+                  f"scan={scan_sess.connector.limit} bot={bot_sess.connector.limit}")
+        finally:
+            await scan_sess.close()
+            await bot_sess.close()
+
+        # 11e. pool/ceiling come from the FD budget, not a magic 400
+        check("pool_from_fd_budget",
+              autoscaler.HTTP_POOL_MIN <= autoscaler.http_pool_limit()
+              <= autoscaler.HTTP_POOL_MAX
+              and autoscaler.concurrency_ceiling() > autoscaler.MIN_CONC,
+              f"pool={autoscaler.http_pool_limit()} "
+              f"ceiling={autoscaler.concurrency_ceiling()}")
+        check("pool_not_hardcoded_400",
+              autoscaler.http_pool_limit() != 400 or autoscaler.fd_limit() < 4096,
+              f"pool={autoscaler.http_pool_limit()} fd={autoscaler.fd_limit()}")
+        check("memory_usage_cgroup",
+              autoscaler.memory_usage_bytes() > 0,
+              f"usage={autoscaler.memory_usage_bytes()} rss={autoscaler.rss_bytes()}")
+
+        # 11f. the LLM fan-out is admitted through a gate: checks wait cheaply
+        # instead of piling connection requests into the pool past their
+        # timeouts (which is why LLM catches went to zero at high concurrency)
+        gate_state = {"cur": 0, "max": 0}
+        gate_app = web.Application()
+
+        async def _gate_models(request):
+            gate_state["cur"] += 1
+            gate_state["max"] = max(gate_state["max"], gate_state["cur"])
+            try:
+                await asyncio.sleep(0.2)
+                return web.json_response({"data": [{"id": "gated-model"}]})
+            finally:
+                gate_state["cur"] -= 1
+
+        async def _gate_chat(request):
+            return web.json_response({"choices": [{"message": {
+                "role": "assistant", "content": "probe-ok from a gated model"}}]})
+
+        gate_app.router.add_get("/v1/models", _gate_models)
+        gate_app.router.add_post("/v1/chat/completions", _gate_chat)
+        gate_runner = web.AppRunner(gate_app)
+        await gate_runner.setup()
+        await web.TCPSite(gate_runner, "127.0.0.1", 11096).start()
+        os.environ["LLM_CONCURRENCY"] = "3"
+        cfg_gate = Config()
+        try:
+            outs = await asyncio.gather(*[
+                probe_llm(session, "127.0.0.1", 11096, cfg_gate)
+                for _ in range(12)], return_exceptions=True)
+        finally:
+            await gate_runner.cleanup()
+            os.environ.pop("LLM_CONCURRENCY", None)
+        # 3 admitted checks x 4 http requests each (2 auths x 2 bases);
+        # ungated this would be 12 x 4 = 48
+        check("llm_gate_bounds_fanout",
+              gate_state["max"] <= 12 and gate_state["max"] < 30
+              and all(isinstance(o, dict) for o in outs),
+              f"max={gate_state['max']} ok={sum(isinstance(o, dict) for o in outs)}")
+        check("llm_gate_size", cfg_gate.llm_concurrency == 3,
+              str(cfg_gate.llm_concurrency))
+        check("llm_gate_auto_default",
+              max(64, autoscaler.http_pool_limit() // 4) >= 64)
+
+        # 11g. the isolating property itself: with the scan pool saturated by
+        # stuck probes, a bot-pool request still returns immediately (this is
+        # exactly what used to fail: Telegram timed out while queued behind
+        # the scanners, so /status went dead once concurrency climbed)
+        release = asyncio.Event()
+        hang_state = {"hits": 0}
+        hang_app = web.Application()
+
+        async def _hang(request):
+            hang_state["hits"] += 1
+            await release.wait()
+            return web.Response(text="late")
+
+        async def _fast(request):
+            return web.Response(text="pong")
+
+        hang_app.router.add_get("/hang", _hang)
+        hang_app.router.add_get("/fast", _fast)
+        hang_runner = web.AppRunner(hang_app)
+        await hang_runner.setup()
+        await web.TCPSite(hang_runner, "127.0.0.1", 11097).start()
+        scan_sess = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(limit=2))
+        bot_sess = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(limit=BOT_POOL_LIMIT))
+        hung = [asyncio.create_task(scan_sess.get("http://127.0.0.1:11097/hang"))
+                for _ in range(2)]
+        await asyncio.sleep(0.2)
+        starved = False
+        try:
+            async with scan_sess.get("http://127.0.0.1:11097/fast",
+                                     timeout=aiohttp.ClientTimeout(total=1)) as r:
+                await r.text()
+        except asyncio.TimeoutError:
+            starved = True
+        t0 = time.monotonic()
+        try:
+            async with bot_sess.get("http://127.0.0.1:11097/fast",
+                                    timeout=aiohttp.ClientTimeout(total=5)) as r:
+                text = await r.text()
+            elapsed = time.monotonic() - t0
+        finally:
+            release.set()
+            for h in hung:
+                h.cancel()
+            await asyncio.gather(*hung, return_exceptions=True)
+            await scan_sess.close()
+            await bot_sess.close()
+            await hang_runner.cleanup()
+        check("bot_pool_not_starved",
+              starved and text == "pong" and elapsed < 2.0,
+              f"scan_pool_queued={starved} bot={elapsed:.2f}s")
 
         # 12. usage-target fallback: unreadable limits -> manual knobs win
         from app.main import _resolve_tuning

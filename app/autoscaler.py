@@ -55,6 +55,9 @@ WORKER_SLACK = 1.5  # keep the pump comfortably ahead of the semaphore
 # small instances, the FD limit on any instance (one check holds up to two
 # raw sockets, plus the shared aiohttp pool).
 SAFETY_MAX_CONC = 100_000
+FD_RESERVE = 512      # bot session, web server, feeds, transient sockets
+HTTP_POOL_MIN = 256
+HTTP_POOL_MAX = 8192  # the scanners' shared aiohttp pool
 WARMUP_S = 90      # let pool/feed startup settle before measuring
 INTERVAL_S = 30
 BAND = 0.08        # hysteresis: only ramp up while this far below target
@@ -139,6 +142,53 @@ def cpu_seconds():
         return 0.0
 
 
+def _stat_value(text, key):
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == key:
+            try:
+                return int(parts[1])
+            except ValueError:
+                return 0
+    return 0
+
+
+def memory_usage_bytes():
+    """Memory this container is charged for (falls back to RSS).
+
+    This is the number the kernel's OOM killer compares against memory.max,
+    and unlike /proc RSS it includes kernel-side socket buffers — which is
+    where a scanner with tens of thousands of in-flight sockets actually
+    spends memory. Reclaimable page cache ("file" / total_cache) is
+    subtracted, since the kernel drops that before killing us.
+    """
+    used = _read("/sys/fs/cgroup/memory.current")
+    if used:
+        try:
+            n = int(used)
+        except ValueError:
+            n = 0
+        if n:
+            stat = _read("/sys/fs/cgroup/memory.stat")
+            cache = _stat_value(stat, "file")
+            if cache and cache < n:
+                n -= cache
+            return n
+    used = _read("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+    if used:
+        try:
+            n = int(used)
+        except ValueError:
+            n = 0
+        if n:
+            stat = _read("/sys/fs/cgroup/memory/memory.stat")
+            cache = _stat_value(stat, "total_cache")
+            if cache and cache < n:
+                n -= cache
+            return n
+    return rss_bytes()
+
+
 def fd_limit():
     """Soft limit on open file descriptors (0 when unlimited/unknown)."""
     try:
@@ -148,18 +198,56 @@ def fd_limit():
     return soft if soft > 0 else 0
 
 
+def raise_fd_limit():
+    """Lift the soft nofile limit to the hard one, if it is lower.
+
+    Runtimes routinely leave a low soft limit in place while the hard limit
+    is generous; the concurrency ceiling is derived from this number, so
+    lifting it is free headroom. Returns (before, after).
+    """
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (ValueError, OSError, AttributeError):
+        return 0, 0
+    if hard < 0 or soft >= hard:  # -1 = RLIM_INFINITY
+        return soft, soft
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    except (ValueError, OSError):
+        return soft, soft
+    return soft, hard
+
+
+def http_pool_limit():
+    """Connection pool for the scanners' shared aiohttp session.
+
+    A check fans out to up to four HTTP requests (2 schemes x 2 API bases),
+    so a small pool does not throttle politely — it queues requests until
+    their own timeouts expire, which wastes a slot's worth of memory and
+    makes LLM probes useless at high concurrency. Sized from the FD budget
+    instead: roughly an eighth of it, the rest going to the two raw sockets
+    a check can hold.
+    """
+    limit = fd_limit()
+    if limit <= 0:
+        return HTTP_POOL_MAX
+    return min(HTTP_POOL_MAX, max(HTTP_POOL_MIN, (limit - FD_RESERVE) // 8))
+
+
 def concurrency_ceiling():
     """Highest concurrency worth attempting on this container.
 
     Not a tuning decision: an in-flight check can hold two raw sockets
-    (SOCKS5 + HTTP proxy) plus the shared aiohttp pool, so past the FD
-    limit checks would fail with EMFILE and scanning would degrade
-    silently. Everything else is left to the RAM target and the CPU loop.
+    (SOCKS5 + HTTP proxy) across two groups, plus a share of the HTTP pool,
+    so past the FD limit checks would fail with EMFILE and scanning would
+    degrade silently. Everything else is left to the RAM target and the CPU
+    loop. The bot has its own session and is never in this budget.
     """
     limit = fd_limit()
     if limit <= 0:
         return SAFETY_MAX_CONC
-    return min(SAFETY_MAX_CONC, max(MIN_CONC, (limit - 512) // 4))
+    room = limit - FD_RESERVE - http_pool_limit()
+    return min(SAFETY_MAX_CONC, max(MIN_CONC, room // 4))
 
 
 def next_concurrency(conc, cpu_ratio, ram_ratio, cpu_target, ram_target, ceiling):
@@ -230,10 +318,10 @@ class Autoscaler:
                         self.cores, self.mem_limit, self.conc)
             return
         log.info("autoscale: %.2f cores / %dMB limit — targets cpu %.0f%% ram %.0f%%"
-                 " — concurrency ceiling %d (fd limit %s, no tuning cap)",
+                 " — concurrency ceiling %d, http pool %d (fd limit %s, no tuning cap)",
                  self.cores, self.mem_limit // (1 << 20),
                  self.cpu_target * 100, self.ram_target * 100,
-                 self.ceiling, fd_limit() or "unlimited")
+                 self.ceiling, http_pool_limit(), fd_limit() or "unlimited")
         try:
             await asyncio.wait_for(stop.wait(), timeout=WARMUP_S)
             return
@@ -251,7 +339,7 @@ class Autoscaler:
             elapsed = max(0.001, now - last_t)
             cpu_ratio = (used - last_cpu) / (elapsed * self.cores)
             last_cpu, last_t = used, now
-            ram = rss_bytes()
+            ram = memory_usage_bytes()
             ram_ratio = ram / self.mem_limit
             old = self.conc
             new = next_concurrency(self.conc, cpu_ratio, ram_ratio,
@@ -259,8 +347,9 @@ class Autoscaler:
                                    self.ceiling)
             self.stats.usage = {
                 "cpu": cpu_ratio, "cores": self.cores,
-                "ram": ram, "mem_limit": self.mem_limit,
+                "ram": ram, "rss": rss_bytes(), "mem_limit": self.mem_limit,
                 "conc": new, "ceiling": self.ceiling,
+                "pool": http_pool_limit(),
                 "workers": workers_for(new, self.per_unit),
                 "cpu_target": self.cpu_target * 100,
                 "ram_target": self.ram_target * 100,
