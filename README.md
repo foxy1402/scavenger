@@ -305,7 +305,8 @@ Two real limits remain, both physical rather than chosen:
   to go higher.
 
 `/status` shows the live picture: `cpu X% of N cores (target T%) · ram A/BMB
-(P%, target R%) · conc=C/ceiling workers=W`.
+(P%, target R%) · conc=C/ceiling workers=W pool=P llm=G` (`pool` = the
+scanners' HTTP connection pool, `llm` = how many LLM probes may be in flight).
 
 Two details worth knowing when concurrency is high:
 

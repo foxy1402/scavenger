@@ -350,6 +350,7 @@ class Autoscaler:
                 "ram": ram, "rss": rss_bytes(), "mem_limit": self.mem_limit,
                 "conc": new, "ceiling": self.ceiling,
                 "pool": http_pool_limit(),
+                "gate": getattr(self.cfg, "llm_concurrency", 0),
                 "workers": workers_for(new, self.per_unit),
                 "cpu_target": self.cpu_target * 100,
                 "ram_target": self.ram_target * 100,
