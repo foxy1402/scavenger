@@ -2,6 +2,7 @@ import asyncio
 import ipaddress
 import logging
 import random
+import time
 
 from app.probes import probe_http, probe_llm, probe_socks5
 from app.ranges import CloudRangePool
@@ -10,6 +11,20 @@ from app.store import utcnow_iso
 log = logging.getLogger("scavenger.scanners")
 
 PROBE_TYPES = (("socks5", probe_socks5), ("http_proxy", probe_http), ("llm", probe_llm))
+
+# Host-level resource exhaustion is otherwise invisible: probes swallow their
+# exceptions and report "nothing here", so running out of file descriptors,
+# ephemeral ports or socket buffers looks exactly like a quiet range. Name it
+# when it happens — it is the difference between "tune lower" and "no luck".
+RESOURCE_ERRNOS = {12: "ENOMEM", 23: "ENFILE", 24: "EMFILE",
+                   99: "EADDRNOTAVAIL", 105: "ENOBUFS"}
+
+
+def _errno_of(res):
+    errno = getattr(res, "errno", None)
+    if errno is None:  # aiohttp wraps OS errors in ClientConnectorError
+        errno = getattr(getattr(res, "os_error", None), "errno", None)
+    return errno if errno in RESOURCE_ERRNOS else None
 
 
 class ScannerGroup:
@@ -31,6 +46,7 @@ class ScannerGroup:
         self._worker_tasks = None  # set by run(); None = not started yet
         self._session = None
         self._stop = None
+        self._resource_warned_at = 0.0
 
     def set_concurrency(self, n):
         """Resize the probe semaphore at runtime (autoscaler hook). Tasks
@@ -153,8 +169,23 @@ class ScannerGroup:
         # record outside the semaphore: the Telegram send must not hold a
         # probe slot
         for (ptype, _), res in zip(PROBE_TYPES, results):
-            if isinstance(res, dict):
+            if isinstance(res, BaseException):
+                self._note_resource_error(res)
+            elif isinstance(res, dict):
                 await self._record(ptype, ip, port, provider, res)
+
+    def _note_resource_error(self, res):
+        errno = _errno_of(res)
+        if errno is None:
+            return
+        now = time.monotonic()
+        if now - self._resource_warned_at < 60:
+            return
+        self._resource_warned_at = now
+        log.warning("%s: probes are failing with %s — this container is out "
+                    "of network resources, so results here are not real "
+                    "scans; lower USAGE_TARGET/RAM_TARGET or raise the "
+                    "container's limits", self.name, RESOURCE_ERRNOS[errno])
 
     async def _record(self, ptype, ip, port, provider, res):
         item = {

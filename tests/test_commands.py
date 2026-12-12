@@ -454,6 +454,17 @@ async def run():
               starved and text == "pong" and elapsed < 2.0,
               f"scan_pool_queued={starved} bot={elapsed:.2f}s")
 
+        # 11h. host resource exhaustion is surfaced instead of looking like a
+        # quiet range (fd/port/socket-buffer errors otherwise vanish in probes)
+        from app.scanners import RESOURCE_ERRNOS, _errno_of
+        wrapped = type("E", (), {"os_error": OSError(99, "cannot assign")})()
+        check("resource_error_detected",
+              _errno_of(OSError(24, "too many open files")) == 24
+              and _errno_of(wrapped) == 99
+              and _errno_of(ValueError("nope")) is None
+              and {24, 99, 105} <= set(RESOURCE_ERRNOS),
+              f"wrapped={_errno_of(wrapped)}")
+
         # 12. usage-target fallback: unreadable limits -> manual knobs win
         from app.main import _resolve_tuning
         real_cores = autoscaler.available_cores
