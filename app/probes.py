@@ -37,8 +37,34 @@ def llm_gate(cfg):
     return _llm_gate
 
 
+# Why probes end the way they do, counted for the scanner's periodic line.
+# Without this, "1.3M checks, 0 catches" cannot be told apart from "the host
+# is dropping our packets" — refused=everything means the ranges are simply
+# empty, connect_timeout=everything means the network or the box is in the way.
+OUTCOMES = {}
+
+
+def count(key):
+    OUTCOMES[key] = OUTCOMES.get(key, 0) + 1
+
+
+def top_outcomes(n=5):
+    return ",".join(f"{k}={v}" for k, v in
+                    sorted(OUTCOMES.items(), key=lambda kv: -kv[1])[:n])
+
+
 async def _tcp_connect(ip, port, timeout):
-    return await asyncio.wait_for(asyncio.open_connection(ip, port), timeout)
+    try:
+        return await asyncio.wait_for(asyncio.open_connection(ip, port), timeout)
+    except asyncio.TimeoutError:
+        count("connect_timeout")
+        raise
+    except ConnectionRefusedError:
+        count("refused")
+        raise
+    except OSError as e:
+        count(f"os_err_{e.errno}")
+        raise
 
 
 async def _read_exact(reader, n, timeout):
@@ -337,14 +363,18 @@ async def _llm_chat(session, api, model, headers, ssl_param, cfg):
         # greeting ("Hello! How can I help you today?") means there is no real
         # model behind it — weeks of catches showed those are the majority
         if cfg.llm_require_echo and not _echoes_probe(content):
+            count("llm_ghost")
             log.debug("ghost gateway reply ignored: %r", content[:80])
             return None, r.status
+        count("llm_hit")
         return {"model": model, "reply": content[:200], "status": "ok"}, r.status
     if finish.lower() == "length":
         # no visible answer but the budget ran out: reasoning models spent it
+        count("llm_hit")
         return ({"model": model,
                  "reply": "(empty — token budget consumed in reasoning)",
                  "status": "length"}, r.status)
+    count("llm_empty")
     return None, r.status
 
 

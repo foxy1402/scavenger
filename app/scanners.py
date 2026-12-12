@@ -4,6 +4,7 @@ import logging
 import random
 import time
 
+from app import probes
 from app.probes import probe_http, probe_llm, probe_socks5
 from app.ranges import CloudRangePool
 from app.store import utcnow_iso
@@ -138,9 +139,9 @@ class ScannerGroup:
                 log.debug("%s unit %s failed: %s", self.name, cidr24, e)
             self.units_done += 1
             if self.units_done % 100 == 0:
-                log.info("%s: units=%d checks=%d catches=%d conc=%d",
+                log.info("%s: units=%d checks=%d catches=%d conc=%d outcomes=%s",
                          self.name, self.units_done, self.checks_done,
-                         self.catches, self.concurrency)
+                         self.catches, self.concurrency, probes.top_outcomes())
 
     async def _scan_unit(self, session, provider, cidr24):
         net = ipaddress.ip_network(cidr24)

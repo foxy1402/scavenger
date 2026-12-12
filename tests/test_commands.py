@@ -164,6 +164,14 @@ async def run():
         check("probe_socks5_dead", d is None, repr(d))
         dl = await probe_llm(session, "127.0.0.1", 11089, cfg)
         check("probe_llm_dead", dl is None, repr(dl))
+        # outcome counters: what the scanner's periodic line reports, so a
+        # quiet scan can be read as "empty ranges" or "host in the way"
+        check("probe_outcomes_counted",
+              probes.OUTCOMES.get("refused", 0) > 0
+              and probes.OUTCOMES.get("llm_hit", 0) > 0
+              and probes.OUTCOMES.get("llm_ghost", 0) > 0
+              and probes.top_outcomes().count("=") >= 3,
+              repr(probes.top_outcomes()))
 
         # 3. store: add + dedupe
         now = utcnow_iso()
@@ -302,6 +310,15 @@ async def run():
               or autoscaler.fd_limit() < 7000,
               f"ceiling={autoscaler.concurrency_ceiling()} "
               f"fd={autoscaler.fd_limit()}")
+        # the ceiling is the minimum of the physical limits, nothing else
+        check("ceiling_is_physical_min",
+              autoscaler.concurrency_ceiling() == min(
+                  [autoscaler.SAFETY_MAX_CONC]
+                  + list(autoscaler.ceiling_sources().values())),
+              repr(autoscaler.ceiling_sources()))
+        check("conntrack_readable",
+              autoscaler.conntrack_limit() > 0,
+              str(autoscaler.conntrack_limit()))
         check("workers_track_concurrency",
               autoscaler.workers_for(8000, 40) * 40 >= 8000
               and autoscaler.workers_for(1500, 40) == 57

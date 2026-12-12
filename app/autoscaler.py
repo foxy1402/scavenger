@@ -234,20 +234,49 @@ def http_pool_limit():
     return min(HTTP_POOL_MAX, max(HTTP_POOL_MIN, (limit - FD_RESERVE) // 8))
 
 
+def conntrack_limit():
+    """Host-side connection tracking table for this network namespace.
+
+    Every probe connection is tracked, and when the table is full the kernel
+    starts dropping packets — connections hang instead of being refused, so
+    scanning silently degrades into timeouts (which is also how the OOM-free
+    "ran for hours and caught nothing" case happens).
+    """
+    try:
+        n = int(_read("/proc/sys/net/netfilter/nf_conntrack_max"))
+    except ValueError:
+        return 0
+    return n if n > 0 else 0
+
+
+def ceiling_sources():
+    """The physical limits behind concurrency_ceiling(), for logging."""
+    out = {}
+    limit = fd_limit()
+    if limit > 0:
+        out["fds"] = max(MIN_CONC, (limit - FD_RESERVE - http_pool_limit()) // 4)
+    ct = conntrack_limit()
+    if ct > 0:
+        # a check can hold two raw sockets across two groups, and the table
+        # is shared with the bot, feeds and everything else in the namespace
+        out["conntrack"] = max(MIN_CONC, int(ct * 0.8) // 4)
+    return out
+
+
 def concurrency_ceiling():
     """Highest concurrency worth attempting on this container.
 
-    Not a tuning decision: an in-flight check can hold two raw sockets
-    (SOCKS5 + HTTP proxy) across two groups, plus a share of the HTTP pool,
-    so past the FD limit checks would fail with EMFILE and scanning would
-    degrade silently. Everything else is left to the RAM target and the CPU
-    loop. The bot has its own session and is never in this budget.
+    Not a tuning decision: these are the limits past which work stops being
+    done at all — FDs run out (EMFILE) or the conntrack table overflows and
+    packets get dropped, in both cases with probes failing while they still
+    burn CPU and RAM. Everything else is left to the RAM target and the CPU
+    loop, with no ceiling of its own. The bot has its own session and is
+    never in this budget.
     """
-    limit = fd_limit()
-    if limit <= 0:
+    sources = ceiling_sources()
+    if not sources:
         return SAFETY_MAX_CONC
-    room = limit - FD_RESERVE - http_pool_limit()
-    return min(SAFETY_MAX_CONC, max(MIN_CONC, room // 4))
+    return min([SAFETY_MAX_CONC] + list(sources.values()))
 
 
 def next_concurrency(conc, cpu_ratio, ram_ratio, cpu_target, ram_target, ceiling):
@@ -318,10 +347,13 @@ class Autoscaler:
                         self.cores, self.mem_limit, self.conc)
             return
         log.info("autoscale: %.2f cores / %dMB limit — targets cpu %.0f%% ram %.0f%%"
-                 " — concurrency ceiling %d, http pool %d (fd limit %s, no tuning cap)",
+                 " — concurrency ceiling %d (%s; http pool %d, no tuning cap)",
                  self.cores, self.mem_limit // (1 << 20),
                  self.cpu_target * 100, self.ram_target * 100,
-                 self.ceiling, http_pool_limit(), fd_limit() or "unlimited")
+                 self.ceiling,
+                 ", ".join(f"{k} {v}" for k, v in ceiling_sources().items())
+                 or "no limit readable",
+                 http_pool_limit())
         try:
             await asyncio.wait_for(stop.wait(), timeout=WARMUP_S)
             return
@@ -379,8 +411,9 @@ class Autoscaler:
                 # the one limit waiting cannot fix: say it once, loudly
                 self._ceiling_warned = True
                 log.warning(
-                    "autoscale: concurrency ceiling %d reached (fd limit %s) "
+                    "autoscale: concurrency ceiling %d reached (%s) "
                     "but cpu is only %.0f%% of the %.0f%% target — raise the "
-                    "container's nofile limit (ulimits) to go higher",
-                    self.ceiling, fd_limit() or "unlimited", cpu_ratio * 100,
-                    self.cpu_target * 100)
+                    "container's nofile / conntrack limits to go higher",
+                    self.ceiling,
+                    ", ".join(f"{k} {v}" for k, v in ceiling_sources().items()),
+                    cpu_ratio * 100, self.cpu_target * 100)
